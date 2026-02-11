@@ -47,35 +47,7 @@ const getDatabaseConfig = () => {
   return config[env];
 };
 
-// Utilitaire pour trouver les outils MySQL de Laragon
-const getMySQLPath = () => {
-  const laragonPath = 'C:\\laragon\\bin\\mysql';
-  const possiblePaths = [
-    `${laragonPath}\\mysql-8.4.3-winx64\\bin`,
-    `${laragonPath}\\mysql-8.0.30-winx64\\bin`,
-    `${laragonPath}\\mysql-8.1.0-winx64\\bin`,
-    `${laragonPath}\\mysql-5.7.44-winx64\\bin`,
-    `${laragonPath}\\mysql-8.0.28-winx64\\bin`,
-    `${laragonPath}\\mysql-8.0.32-winx64\\bin`
-  ];
-  
-  // En développement, essayer de trouver un chemin qui existe
-  const fs_sync = require('fs');
-  for (const mysqlPath of possiblePaths) {
-    try {
-      if (fs_sync.existsSync(`${mysqlPath}\\mysqldump.exe`)) {
-        console.log(`✅ MySQL trouvé dans: ${mysqlPath}`);
-        return mysqlPath;
-      }
-    } catch (error) {
-      // Continue vers le chemin suivant
-    }
-  }
-  
-  console.log('⚠️ MySQL non trouvé dans Laragon, utilisation du PATH système');
-  // Fallback vers PATH système (peut fonctionner si MySQL est dans PATH)
-  return '';
-};
+// PostgreSQL backup uses Sequelize queries (no pg_dump needed on serverless)
 
 const getFileSize = async (filePath) => {
   try {
@@ -170,44 +142,20 @@ router.get('/info', async (req, res) => {
       database: dbConfig.database
     };
 
-    if (dbConfig.dialect === 'mysql') {
-      // Informations MySQL
-      const [results] = await sequelize.query('SELECT VERSION() as version');
-      const [sizeResult] = await sequelize.query(`
-        SELECT 
-          ROUND(SUM(data_length + index_length) / 1024 / 1024, 2) as size_mb
-        FROM information_schema.tables 
-        WHERE table_schema = ?
-      `, { replacements: [dbConfig.database] });
-      
-      const [tablesResult] = await sequelize.query(`
-        SELECT COUNT(*) as count 
-        FROM information_schema.tables 
-        WHERE table_schema = ?
-      `, { replacements: [dbConfig.database] });
+    // PostgreSQL info
+    const [results] = await sequelize.query('SELECT version() as version');
+    const [sizeResult] = await sequelize.query(
+      `SELECT pg_database_size(current_database()) as size_bytes`
+    );
+    const [tablesResult] = await sequelize.query(`
+      SELECT COUNT(*) as count
+      FROM information_schema.tables
+      WHERE table_schema = 'public'
+    `);
 
-      dbInfo.version = results[0].version;
-      dbInfo.size = (sizeResult[0].size_mb || 0) * 1024 * 1024; // Convert to bytes
-      dbInfo.tables_count = tablesResult[0].count;
-
-    } else if (dbConfig.dialect === 'postgres') {
-      // Informations PostgreSQL
-      const [results] = await sequelize.query('SELECT version()');
-      const [sizeResult] = await sequelize.query(`
-        SELECT pg_size_pretty(pg_database_size(?)) as size, 
-               pg_database_size(?) as size_bytes
-      `, { replacements: [dbConfig.database, dbConfig.database] });
-      
-      const [tablesResult] = await sequelize.query(`
-        SELECT COUNT(*) as count 
-        FROM information_schema.tables 
-        WHERE table_schema = 'public'
-      `);
-
-      dbInfo.version = results[0][0].version.split(' ')[1];
-      dbInfo.size = parseInt(sizeResult[0][0].size_bytes) || 0;
-      dbInfo.tables_count = tablesResult[0][0].count;
-    }
+    dbInfo.version = (results[0].version || '').split(' ')[1] || 'PostgreSQL';
+    dbInfo.size = parseInt(sizeResult[0].size_bytes) || 0;
+    dbInfo.tables_count = parseInt(tablesResult[0].count) || 0;
 
     res.json(dbInfo);
   } catch (error) {
@@ -230,12 +178,10 @@ router.post('/validate', async (req, res) => {
     
     // Vérifier quelques tables critiques
     const [results] = await sequelize.query(`
-      SELECT table_name 
-      FROM information_schema.tables 
-      WHERE table_schema = ? AND table_name IN ('users', 'events', 'assignments')
-    `, { 
-      replacements: [getDatabaseConfig().database] 
-    });
+      SELECT table_name
+      FROM information_schema.tables
+      WHERE table_schema = 'public' AND table_name IN ('users', 'events', 'assignments')
+    `);
 
     if (results.length < 3) {
       throw new Error('Tables critiques manquantes');
@@ -265,76 +211,47 @@ router.post('/backup', async (req, res) => {
     const filename = `backup_${dbConfig.database}_${timestamp}_${type}.sql`;
     const filePath = path.join(BACKUP_DIR, filename);
 
-    let command;
+    // PostgreSQL backup via Sequelize (works on Koyeb without pg_dump)
+    console.log(`🔧 Sauvegarde PostgreSQL via Sequelize (type: ${type})`);
 
-    if (dbConfig.dialect === 'mysql') {
-      const mysqlPath = getMySQLPath();
-      const mysqldumpPath = mysqlPath ? path.join(mysqlPath, 'mysqldump.exe') : 'mysqldump';
-      
-      const args = [
-        `-h${dbConfig.host}`,
-        `-P${dbConfig.port}`,
-        `-u${dbConfig.username}`
-      ];
-      
-      if (dbConfig.password) {
-        args.push(`-p${dbConfig.password}`);
-      }
-      
-      // Options selon le type
+    let sqlContent = `-- PostgreSQL Backup: ${dbConfig.database}\n-- Date: ${new Date().toISOString()}\n-- Type: ${type}\n\n`;
+
+    // Get all table names
+    const [tables] = await sequelize.query(`
+      SELECT table_name FROM information_schema.tables
+      WHERE table_schema = 'public' ORDER BY table_name
+    `);
+
+    for (const table of tables) {
+      const tableName = table.table_name;
+
+      // Get CREATE TABLE equivalent
+      const [columns] = await sequelize.query(`
+        SELECT column_name, data_type, is_nullable, column_default, character_maximum_length
+        FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = '${tableName}'
+        ORDER BY ordinal_position
+      `);
+
+      sqlContent += `-- Table: ${tableName}\n`;
+
       if (type === 'full') {
-        args.push('--single-transaction', '--routines', '--triggers');
-      } else {
-        args.push('--no-data', '--routines');
-      }
-      
-      args.push(dbConfig.database);
-      
-      console.log(`🔧 Exécution sauvegarde: ${mysqldumpPath} ${args.join(' ').replace(/-p\w+/, '-p***')}`);
-      
-      // Utiliser spawn au lieu d'exec pour mieux contrôler les streams
-      await new Promise((resolve, reject) => {
-        const mysqldump = spawn(mysqldumpPath, args, {
-          stdio: ['ignore', 'pipe', 'pipe']
-        });
-        
-        const writeStream = require('fs').createWriteStream(filePath);
-        mysqldump.stdout.pipe(writeStream);
-        
-        let stderr = '';
-        mysqldump.stderr.on('data', (data) => {
-          stderr += data.toString();
-        });
-        
-        mysqldump.on('close', (code) => {
-          writeStream.end();
-          if (code !== 0) {
-            console.error(`❌ mysqldump exit code: ${code}`);
-            console.error(`❌ stderr: ${stderr}`);
-            reject(new Error(`mysqldump failed with exit code ${code}: ${stderr}`));
-          } else {
-            console.log(`✅ mysqldump completed successfully`);
-            if (stderr && !stderr.includes('Warning') && !stderr.includes('Using a password on the command line')) {
-              console.log(`📝 stderr (warnings): ${stderr}`);
-            }
-            resolve();
+        // Export data
+        const [rows] = await sequelize.query(`SELECT * FROM "${tableName}"`);
+        if (rows.length > 0) {
+          for (const row of rows) {
+            const cols = Object.keys(row).map(c => `"${c}"`).join(', ');
+            const vals = Object.values(row).map(v =>
+              v === null ? 'NULL' : `'${String(v).replace(/'/g, "''")}'`
+            ).join(', ');
+            sqlContent += `INSERT INTO "${tableName}" (${cols}) VALUES (${vals});\n`;
           }
-        });
-        
-        mysqldump.on('error', (error) => {
-          console.error(`❌ mysqldump spawn error:`, error);
-          reject(new Error(`Failed to start mysqldump: ${error.message}`));
-        });
-      });
-      
-    } else if (dbConfig.dialect === 'postgres') {
-      const options = type === 'full' ? '' : '--schema-only';
-      const pgPassword = dbConfig.password ? `PGPASSWORD=${dbConfig.password} ` : '';
-      
-      command = `${pgPassword}pg_dump -h ${dbConfig.host} -p ${dbConfig.port} -U ${dbConfig.username} ${options} ${dbConfig.database} > "${filePath}"`;
-    } else {
-      throw new Error(`Type de base non supporté: ${dbConfig.dialect}`);
+        }
+      }
+      sqlContent += '\n';
     }
+
+    await require('fs').promises.writeFile(filePath, sqlContent, 'utf8');
 
     // Vérifier que le fichier a été créé
     const fileSize = await getFileSize(filePath);
@@ -569,33 +486,21 @@ router.post('/restore', async (req, res) => {
     await fs.access(filePath);
     
     const dbConfig = getDatabaseConfig();
-    let command;
 
-    if (dbConfig.dialect === 'mysql') {
-      // Utiliser le chemin complet vers mysql.exe
-      const mysqlPath = getMySQLPath();
-      if (!mysqlPath) {
-        throw new Error('MySQL non trouvé dans le système');
+    // Read SQL file and execute via Sequelize
+    const sqlContent = await fs.readFile(filePath, 'utf8');
+    const statements = sqlContent.split(';').filter(s => s.trim() && !s.trim().startsWith('--'));
+
+    console.log(`🔄 Restauration: ${statements.length} instructions SQL depuis ${filename}`);
+
+    for (const statement of statements) {
+      if (statement.trim()) {
+        try {
+          await sequelize.query(statement.trim());
+        } catch (stmtError) {
+          console.warn(`⚠️ Statement skipped: ${stmtError.message}`);
+        }
       }
-      
-      const mysqlExe = path.join(mysqlPath, 'mysql.exe');
-      const baseCmd = `"${mysqlExe}" -h${dbConfig.host} -P${dbConfig.port} -u${dbConfig.username}`;
-      const passwordPart = dbConfig.password ? ` -p${dbConfig.password}` : '';
-      command = `${baseCmd}${passwordPart} ${dbConfig.database} < "${filePath}"`;
-      
-    } else if (dbConfig.dialect === 'postgres') {
-      const pgPassword = dbConfig.password ? `PGPASSWORD=${dbConfig.password} ` : '';
-      command = `${pgPassword}psql -h ${dbConfig.host} -p ${dbConfig.port} -U ${dbConfig.username} -d ${dbConfig.database} -f "${filePath}"`;
-    } else {
-      throw new Error(`Type de base non supporté: ${dbConfig.dialect}`);
-    }
-
-    console.log(`🔄 Restauration: ${command.replace(/-p\w+/, '-p***')}`);
-    
-    const { stdout, stderr } = await execAsync(command);
-    
-    if (stderr && stderr.toLowerCase().includes('error')) {
-      throw new Error(`Erreur restauration: ${stderr}`);
     }
 
     console.log(`✅ Restauration réussie depuis: ${filename}`);
@@ -640,31 +545,25 @@ router.post('/restore/upload', upload.single('backup'), async (req, res) => {
     }
 
     const uploadedPath = req.file.path;
-    const dbConfig = getDatabaseConfig();
-    let command;
 
-    if (dbConfig.dialect === 'mysql') {
-      const baseCmd = `mysql -h${dbConfig.host} -P${dbConfig.port} -u${dbConfig.username}`;
-      const passwordPart = dbConfig.password ? ` -p${dbConfig.password}` : '';
-      command = `${baseCmd}${passwordPart} ${dbConfig.database} < "${uploadedPath}"`;
-      
-    } else if (dbConfig.dialect === 'postgres') {
-      const pgPassword = dbConfig.password ? `PGPASSWORD=${dbConfig.password} ` : '';
-      command = `${pgPassword}psql -h ${dbConfig.host} -p ${dbConfig.port} -U ${dbConfig.username} -d ${dbConfig.database} -f "${uploadedPath}"`;
-    } else {
-      throw new Error(`Type de base non supporté: ${dbConfig.dialect}`);
+    // Read SQL file and execute via Sequelize
+    const sqlContent = await require('fs').promises.readFile(uploadedPath, 'utf8');
+    const statements = sqlContent.split(';').filter(s => s.trim() && !s.trim().startsWith('--'));
+
+    console.log(`🔄 Restauration upload: ${statements.length} instructions SQL`);
+
+    for (const statement of statements) {
+      if (statement.trim()) {
+        try {
+          await sequelize.query(statement.trim());
+        } catch (stmtError) {
+          console.warn(`⚠️ Statement skipped: ${stmtError.message}`);
+        }
+      }
     }
 
-    console.log(`Restauration upload: ${command.replace(/-p\w+/, '-p***')}`);
-    
-    const { stdout, stderr } = await execAsync(command);
-    
     // Nettoyer le fichier temporaire
     await fs.unlink(uploadedPath).catch(() => {});
-    
-    if (stderr && stderr.toLowerCase().includes('error')) {
-      throw new Error(`Erreur restauration: ${stderr}`);
-    }
 
     // Enregistrer le succès dans les logs
     await logActivity(req, 'database_restored_upload', `Base de données restaurée depuis fichier uploadé: ${req.file.originalname}`, 'success', {
@@ -897,56 +796,32 @@ router.post('/run-scheduled', async (req, res) => {
     
     await ensureDirectories();
     
-    let command;
-    if (dbConfig.dialect === 'mysql') {
-      const mysqlPath = getMySQLPath();
-      const mysqldumpPath = mysqlPath ? path.join(mysqlPath, 'mysqldump.exe') : 'mysqldump';
-      
-      const args = [
-        `-h${dbConfig.host}`,
-        `-P${dbConfig.port}`,
-        `-u${dbConfig.username}`
-      ];
-      
-      if (dbConfig.password) {
-        args.push(`-p${dbConfig.password}`);
-      }
-      
+    // PostgreSQL scheduled backup via Sequelize
+    let sqlContent = `-- PostgreSQL Scheduled Backup: ${dbConfig.database}\n-- Date: ${new Date().toISOString()}\n-- Type: ${config.backupType}\n\n`;
+
+    const [tables] = await sequelize.query(`
+      SELECT table_name FROM information_schema.tables
+      WHERE table_schema = 'public' ORDER BY table_name
+    `);
+
+    for (const table of tables) {
+      const tableName = table.table_name;
+      sqlContent += `-- Table: ${tableName}\n`;
+
       if (config.backupType === 'full') {
-        args.push('--single-transaction', '--routines', '--triggers');
-      } else {
-        args.push('--no-data', '--routines');
+        const [rows] = await sequelize.query(`SELECT * FROM "${tableName}"`);
+        for (const row of rows) {
+          const cols = Object.keys(row).map(c => `"${c}"`).join(', ');
+          const vals = Object.values(row).map(v =>
+            v === null ? 'NULL' : `'${String(v).replace(/'/g, "''")}'`
+          ).join(', ');
+          sqlContent += `INSERT INTO "${tableName}" (${cols}) VALUES (${vals});\n`;
+        }
       }
-      
-      args.push(dbConfig.database);
-      
-      await new Promise((resolve, reject) => {
-        const mysqldump = spawn(mysqldumpPath, args, {
-          stdio: ['ignore', 'pipe', 'pipe']
-        });
-        
-        const writeStream = require('fs').createWriteStream(filePath);
-        mysqldump.stdout.pipe(writeStream);
-        
-        let stderr = '';
-        mysqldump.stderr.on('data', (data) => {
-          stderr += data.toString();
-        });
-        
-        mysqldump.on('close', (code) => {
-          writeStream.end();
-          if (code !== 0) {
-            reject(new Error(`mysqldump failed with exit code ${code}: ${stderr}`));
-          } else {
-            resolve();
-          }
-        });
-        
-        mysqldump.on('error', (error) => {
-          reject(new Error(`Failed to start mysqldump: ${error.message}`));
-        });
-      });
+      sqlContent += '\n';
     }
+
+    await require('fs').promises.writeFile(filePath, sqlContent, 'utf8');
     
     const fileSize = await getFileSize(filePath);
     

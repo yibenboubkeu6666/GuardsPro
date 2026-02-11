@@ -1,33 +1,12 @@
 const { Sequelize } = require('sequelize');
-const mysql = require('mysql2/promise');
 const config = require('../config/database');
 
 const env = process.env.NODE_ENV || 'development';
 const dbConfig = config[env];
 
-// Function to create database if it doesn't exist
-const createDatabaseIfNotExists = async () => {
-  try {
-    const connection = await mysql.createConnection({
-      host: dbConfig.host,
-      port: dbConfig.port,
-      user: dbConfig.username,
-      password: dbConfig.password
-    });
-
-    await connection.query(
-      `CREATE DATABASE IF NOT EXISTS \`${dbConfig.database}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;`
-    );
-
-    console.log(`✅ Database '${dbConfig.database}' is ready.`);
-    await connection.end();
-  } catch (error) {
-    console.error('Error creating database:', error.message);
-  }
-};
-
-// Create database before initializing Sequelize
-const initPromise = createDatabaseIfNotExists();
+// Database init (PostgreSQL - database must already exist on Koyeb)
+const initPromise = Promise.resolve();
+console.log(`✅ Using PostgreSQL database '${dbConfig.database}' on ${dbConfig.host}`);
 
 const sequelize = new Sequelize(
   dbConfig.database,

@@ -1,13 +1,18 @@
 require('dotenv').config();
 
+const productionSSL = process.env.DB_SSL === 'false' ? false : {
+  require: true,
+  rejectUnauthorized: false
+};
+
 module.exports = {
   development: {
-    username: process.env.DB_USER || 'root',
+    username: process.env.DB_USER || 'postgres',
     password: process.env.DB_PASSWORD || '',
     database: process.env.DB_NAME || 'security_guard_db',
     host: process.env.DB_HOST || 'localhost',
-    port: process.env.DB_PORT || 3306,
-    dialect: 'mysql',
+    port: process.env.DB_PORT || 5432,
+    dialect: 'postgres',
     logging: console.log,
     pool: {
       max: 5,
@@ -18,12 +23,12 @@ module.exports = {
     timezone: '+00:00'
   },
   test: {
-    username: process.env.DB_USER || 'root',
+    username: process.env.DB_USER || 'postgres',
     password: process.env.DB_PASSWORD || '',
-    database: process.env.DB_NAME + '_test' || 'security_guard_db_test',
+    database: (process.env.DB_NAME || 'security_guard_db') + '_test',
     host: process.env.DB_HOST || 'localhost',
-    port: process.env.DB_PORT || 3306,
-    dialect: 'mysql',
+    port: process.env.DB_PORT || 5432,
+    dialect: 'postgres',
     logging: false
   },
   production: {
@@ -31,9 +36,12 @@ module.exports = {
     password: process.env.DB_PASSWORD,
     database: process.env.DB_NAME,
     host: process.env.DB_HOST,
-    port: process.env.DB_PORT || 3306,
-    dialect: 'mysql',
+    port: process.env.DB_PORT || 5432,
+    dialect: 'postgres',
     logging: false,
+    dialectOptions: {
+      ssl: productionSSL
+    },
     pool: {
       max: 10,
       min: 2,

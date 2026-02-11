@@ -19,30 +19,7 @@ const getDatabaseConfig = () => {
   return config[env];
 };
 
-const getMySQLPath = () => {
-  const laragonPath = 'C:\\laragon\\bin\\mysql';
-  const possiblePaths = [
-    `${laragonPath}\\mysql-8.4.3-winx64\\bin`,
-    `${laragonPath}\\mysql-8.0.30-winx64\\bin`,
-    `${laragonPath}\\mysql-8.1.0-winx64\\bin`,
-    `${laragonPath}\\mysql-5.7.44-winx64\\bin`,
-    `${laragonPath}\\mysql-8.0.28-winx64\\bin`,
-    `${laragonPath}\\mysql-8.0.32-winx64\\bin`
-  ];
-  
-  const fs_sync = require('fs');
-  for (const mysqlPath of possiblePaths) {
-    try {
-      if (fs_sync.existsSync(`${mysqlPath}\\mysqldump.exe`)) {
-        return mysqlPath;
-      }
-    } catch (error) {
-      // Continue
-    }
-  }
-  
-  return '';
-};
+// PostgreSQL - no external tool path needed
 
 const getFileSize = async (filePath) => {
   try {
@@ -126,55 +103,33 @@ const executeScheduledBackup = async () => {
     // Créer le répertoire si nécessaire
     await fs.mkdir(BACKUP_DIR, { recursive: true });
     
-    if (dbConfig.dialect === 'mysql') {
-      const mysqlPath = getMySQLPath();
-      const mysqldumpPath = mysqlPath ? path.join(mysqlPath, 'mysqldump.exe') : 'mysqldump';
-      
-      const args = [
-        `-h${dbConfig.host}`,
-        `-P${dbConfig.port}`,
-        `-u${dbConfig.username}`
-      ];
-      
-      if (dbConfig.password) {
-        args.push(`-p${dbConfig.password}`);
-      }
-      
+    // PostgreSQL backup via Sequelize
+    const { sequelize } = require('../models');
+    let sqlContent = `-- PostgreSQL Auto Backup: ${dbConfig.database}\n-- Date: ${new Date().toISOString()}\n-- Type: ${config.backupType}\n\n`;
+
+    const [tables] = await sequelize.query(`
+      SELECT table_name FROM information_schema.tables
+      WHERE table_schema = 'public' ORDER BY table_name
+    `);
+
+    for (const table of tables) {
+      const tableName = table.table_name;
+      sqlContent += `-- Table: ${tableName}\n`;
+
       if (config.backupType === 'full') {
-        args.push('--single-transaction', '--routines', '--triggers');
-      } else {
-        args.push('--no-data', '--routines');
+        const [rows] = await sequelize.query(`SELECT * FROM "${tableName}"`);
+        for (const row of rows) {
+          const cols = Object.keys(row).map(c => `"${c}"`).join(', ');
+          const vals = Object.values(row).map(v =>
+            v === null ? 'NULL' : `'${String(v).replace(/'/g, "''")}'`
+          ).join(', ');
+          sqlContent += `INSERT INTO "${tableName}" (${cols}) VALUES (${vals});\n`;
+        }
       }
-      
-      args.push(dbConfig.database);
-      
-      await new Promise((resolve, reject) => {
-        const mysqldump = spawn(mysqldumpPath, args, {
-          stdio: ['ignore', 'pipe', 'pipe']
-        });
-        
-        const writeStream = require('fs').createWriteStream(filePath);
-        mysqldump.stdout.pipe(writeStream);
-        
-        let stderr = '';
-        mysqldump.stderr.on('data', (data) => {
-          stderr += data.toString();
-        });
-        
-        mysqldump.on('close', (code) => {
-          writeStream.end();
-          if (code !== 0) {
-            reject(new Error(`mysqldump failed with exit code ${code}: ${stderr}`));
-          } else {
-            resolve();
-          }
-        });
-        
-        mysqldump.on('error', (error) => {
-          reject(new Error(`Failed to start mysqldump: ${error.message}`));
-        });
-      });
+      sqlContent += '\n';
     }
+
+    await fs.writeFile(filePath, sqlContent, 'utf8');
     
     const fileSize = await getFileSize(filePath);
     
